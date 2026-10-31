@@ -64,7 +64,7 @@ func detachIfInteractive() {
     // Spawn failed: fall through and run in the foreground after all.
 }
 
-/// A borderless window that can take keyboard focus.
+/// A borderless window that can take keyboard focus and keeps its frame.
 ///
 /// Borderless windows refuse key status by default; key is what makes the
 /// Cancel button (and its Esc key equivalent) receive events.
@@ -73,6 +73,16 @@ final class BlackoutWindow: NSWindow {
     ///
     /// returns: Always true, so the Cancel button can receive events.
     override var canBecomeKey: Bool { true }
+
+    /// Keeps the requested frame instead of AppKit's menu-bar adjustment.
+    ///
+    /// The default implementation slides a window down so its top edge clears
+    /// the menu bar, which would leave that strip unblanked on every display.
+    ///
+    /// returns: `frameRect`, unmodified.
+    override func constrainFrameRect(_ frameRect: NSRect, to screen: NSScreen?) -> NSRect {
+        frameRect
+    }
 }
 
 /// Run the break cadence and own the menu bar, as application delegate.
@@ -103,6 +113,9 @@ final class TinyEyeBreak: NSObject, NSApplicationDelegate {
             options: .userInitiatedAllowingIdleSystemSleep, reason: "eye-break timer")
         NSWorkspace.shared.notificationCenter.addObserver(
             self, selector: #selector(woke), name: NSWorkspace.didWakeNotification, object: nil)
+        NotificationCenter.default.addObserver(
+            self, selector: #selector(screensChanged),
+            name: NSApplication.didChangeScreenParametersNotification, object: nil)
 
         refreshStatus()
         scheduleWork()
@@ -139,24 +152,36 @@ final class TinyEyeBreak: NSObject, NSApplicationDelegate {
     ///
     /// returns: Nothing. With no screens attached, re-arm the work timer instead.
     @MainActor @objc private func beginBreak() {
-        let screens = NSScreen.screens
-        guard !screens.isEmpty else {
+        guard installOverlays() else {
             scheduleWork()
             return
         }
-        NSApp.activate()  // so the key overlay can take clicks
-        let mouse = NSEvent.mouseLocation
-        let keyScreen = screens.first { NSMouseInRect(mouse, $0.frame, false) } ?? screens[0]
-        overlays = screens.map { blackoutWindow(on: $0, isKey: $0 == keyScreen) }
         schedule(after: settings.breakSeconds, selector: #selector(endBreak))
         refreshStatus()
     }
 
+    /// Put up one blackout window per screen, Cancel on the screen with the pointer.
+    ///
+    /// returns: True when at least one window went up.
+    @discardableResult
+    @MainActor private func installOverlays() -> Bool {
+        let screens = NSScreen.screens
+        guard !screens.isEmpty else { return false }
+        NSApp.activate()  // so the key overlay can take clicks
+        let mouse = NSEvent.mouseLocation
+        let keyScreen = screens.first { NSMouseInRect(mouse, $0.frame, false) } ?? screens[0]
+        overlays = screens.map { blackoutWindow(on: $0, isKey: $0 == keyScreen) }
+        return true
+    }
+
     /// One blacked-out window for one screen; only the key screen gets Cancel.
     @MainActor private func blackoutWindow(on screen: NSScreen, isKey: Bool) -> BlackoutWindow {
+        // Pass no `screen:` here, otherwise mismatched display resolutions incorrectly
+        // blank out the main pane. Without a screen the rect stays in the global space
+        // `NSScreen.frame` uses, which is what we want.
         let window = BlackoutWindow(
             contentRect: screen.frame, styleMask: .borderless,
-            backing: .buffered, defer: false, screen: screen)
+            backing: .buffered, defer: false)
         window.level = .screenSaver
         window.collectionBehavior = [.canJoinAllSpaces, .fullScreenAuxiliary]
         window.backgroundColor = .black
@@ -169,6 +194,19 @@ final class TinyEyeBreak: NSObject, NSApplicationDelegate {
             window.orderFrontRegardless()
         }
         return window
+    }
+
+    /// Follow a display change that lands in the middle of a break.
+    ///
+    /// Plugging a monitor in, closing the lid, or changing a resolution reposts
+    /// this notification. Rebuilding keeps the blackout matched to the new
+    /// layout: no screen left uncovered, no departed screen still blanked.
+    @MainActor @objc private func screensChanged() {
+        guard !overlays.isEmpty else { return }  // the next break enumerates afresh
+        dismissOverlays()
+        if installOverlays() { return }
+        if !isPaused { scheduleWork() }  // the last display left: end the break early
+        refreshStatus()
     }
 
     /// Clear the blackout and restart the work cycle.
@@ -232,6 +270,15 @@ final class TinyEyeBreak: NSObject, NSApplicationDelegate {
     @MainActor private func applySetting() {
         if !isPaused, overlays.isEmpty { scheduleWork() }
         refreshStatus()
+    }
+
+    /// Start a break now, without waiting out the work interval.
+    ///
+    /// Mostly useful for checking a display setup; the normal cadence resumes
+    /// when the break ends.
+    @MainActor @objc private func breakNow() {
+        guard overlays.isEmpty else { return }
+        beginBreak()
     }
 
     /// Set the work interval, converting to minutes.
@@ -331,6 +378,9 @@ final class TinyEyeBreak: NSObject, NSApplicationDelegate {
         menu.addItem(
             withTitle: isPaused ? "Resume" : "Pause for one hour",
             action: #selector(togglePause), keyEquivalent: "p"
+        ).target = self
+        menu.addItem(
+            withTitle: "Take a break now", action: #selector(breakNow), keyEquivalent: "b"
         ).target = self
         for (title, values, current, unit, action) in [
             (
