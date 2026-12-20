@@ -1,405 +1,434 @@
-// tinyeyebreak.swift: a minimal 20-20-20 eye-break reminder with menu bar controls.
-//
-//   run:   swift tinyeyebreak.swift (or: swiftc -O tinyeyebreak.swift -o tinyeyebreak)
+// tinyeyebreak.swift: a 20-20-20 reminder for the menu bar.
+// Run with swift tinyeyebreak.swift or build with make.
 
 import AppKit
 
-/// The break cadence for the blackout popup.
-///
-/// Everything is stored in whole seconds. The interval picker shows it as minutes;
-/// `everySeconds` is the work time between breaks, `breakSeconds` how long the blackout
-/// stays up.
-typealias Settings = (everySeconds: Int, breakSeconds: Int)
+// MARK: - Break schedule
 
-/// This binary's absolute path, for re-exec and the LaunchAgent plist.
-func currentExecutable() -> URL {
-    URL(fileURLWithPath: CommandLine.arguments[0]).standardizedFileURL
+struct Schedule {
+    static let intervals = [10, 15, 20, 30, 45]
+    static let lengths = [10, 15, 20, 30, 60]
+
+    enum Phase: Equatable {
+        case working, onBreak, paused, asleep
+    }
+
+    private let defaults: UserDefaults
+    private(set) var everyMinutes: Int
+    private(set) var breakSeconds: Int
+    private(set) var phase: Phase = .asleep
+    private(set) var deadline: Date?
+    // A manual break or sleep can temporarily replace the timer for this deadline.
+    private(set) var pausedUntil: Date?
+    private var awaitingWake: Set<Notification.Name> = []
+
+    var canTakeBreak: Bool { phase == .working || phase == .paused }
+
+    init(defaults: UserDefaults = .standard) {
+        self.defaults = defaults
+        let minutes = defaults.integer(forKey: "everyMinutes")
+        let seconds = defaults.integer(forKey: "breakSeconds")
+        everyMinutes = Self.intervals.contains(minutes) ? minutes : 20
+        breakSeconds = Self.lengths.contains(seconds) ? seconds : 20
+    }
+
+    /// Start a fresh work interval after launch, wake, or a break unless still paused.
+    mutating func restart(at now: Date = Date()) {
+        if let pausedUntil, pausedUntil > now {
+            phase = .paused
+            deadline = pausedUntil
+        } else {
+            pausedUntil = nil
+            phase = .working
+            deadline = now.addingTimeInterval(Double(everyMinutes * 60))
+        }
+    }
+
+    // Display sleep, system sleep and fast user switching can overlap.
+    mutating func sleep(until wake: Notification.Name) {
+        awaitingWake.insert(wake)
+        phase = .asleep
+        deadline = nil
+    }
+
+    mutating func wake(_ event: Notification.Name, at now: Date = Date()) {
+        awaitingWake.remove(event)
+        if awaitingWake.isEmpty { restart(at: now) }
+    }
+
+    mutating func togglePause(at now: Date = Date()) {
+        pausedUntil = pausedUntil == nil ? now.addingTimeInterval(3600) : nil
+        if phase != .asleep { restart(at: now) }
+    }
+
+    mutating func takeBreak(at now: Date = Date()) {
+        guard canTakeBreak else { return }
+        phase = .onBreak
+        deadline = now.addingTimeInterval(Double(breakSeconds))
+    }
+
+    mutating func setInterval(_ minutes: Int, at now: Date = Date()) {
+        guard Self.intervals.contains(minutes), minutes != everyMinutes else { return }
+        everyMinutes = minutes
+        defaults.set(minutes, forKey: "everyMinutes")
+        if phase == .working { restart(at: now) }
+    }
+
+    mutating func setLength(_ seconds: Int) {
+        guard Self.lengths.contains(seconds), seconds != breakSeconds else { return }
+        breakSeconds = seconds
+        defaults.set(seconds, forKey: "breakSeconds")
+    }
 }
 
-/// Take a single-instance lock for an unbundled binary, preventing duplicate instances.
-///
-/// Parameters
-/// ----------
-/// path : The lock file to create and hold for the process's lifetime.
-///
-/// returns: True when this process holds the lock.
+// MARK: - Single instance and terminal launches
+
+/// Resolve the binary even when invoked by name from PATH. Leave Swift scripts in place.
+func currentExecutable() -> URL {
+    let argument = URL(fileURLWithPath: CommandLine.arguments[0]).standardizedFileURL
+    guard argument.pathExtension != "swift" else { return argument }
+    var buffer = [UInt8](repeating: 0, count: 4 * Int(MAXPATHLEN))
+    let length = buffer.withUnsafeMutableBytes {
+        proc_pidpath(getpid(), $0.baseAddress, UInt32($0.count))
+    }
+    guard length > 0 else { return argument }
+    return URL(fileURLWithPath: String(decoding: buffer.prefix(Int(length)), as: UTF8.self))
+}
+
+/// Hold the lock until process exit. A second launch needs no additional menu item.
 func acquireLock(_ path: String) -> Bool {
-    let fd = open(path, O_RDWR | O_CREAT | O_CLOEXEC, 0o644)
-    guard fd >= 0, flock(fd, LOCK_EX | LOCK_NB) == 0 else {
-        if fd >= 0 { close(fd) }
+    let fd = open(path, O_RDWR | O_CREAT | O_CLOEXEC, 0o600)
+    guard fd >= 0 else {
+        perror(path)
+        exit(EXIT_FAILURE)
+    }
+    guard flock(fd, LOCK_EX | LOCK_NB) == 0 else {
+        if errno != EWOULDBLOCK {
+            perror(path)
+            exit(EXIT_FAILURE)
+        }
+        close(fd)
         return false
     }
     return true
 }
 
-/// Re-exec the app detached and terminate, unless it already is detached.
-///
-/// A direct terminal launch immediately returns, with the child receiving its own
-/// session (`POSIX_SPAWN_SETSID`) and /dev/null stdio. Skipped when already detached,
-/// when launchd is the parent, and under `swift tinyeyebreak.swift`.
-///
-/// returns: Nothing on the detached path. Otherwise the process exits 0 without return.
+/// Return the terminal to the user. Skip launchd, the detached child and Swift scripts.
 func detachIfInteractive() {
-    if getenv("TINYBREAK_DETACHED") != nil { return }
-    if getppid() == 1 { return }  // launchd: LaunchAgent semantics
-    let argv0 = currentExecutable()
-    guard argv0.pathExtension != "swift" else { return }
+    guard getenv("TINYBREAK_DETACHED") == nil, getppid() != 1 else { return }
+    let executable = currentExecutable()
+    guard executable.pathExtension != "swift" else { return }
     setenv("TINYBREAK_DETACHED", "1", 1)
     var pid: pid_t = 0
     var actions: posix_spawn_file_actions_t?
     posix_spawn_file_actions_init(&actions)
-    posix_spawn_file_actions_addopen(&actions, 0, "/dev/null", O_RDWR, 0)
-    posix_spawn_file_actions_addopen(&actions, 1, "/dev/null", O_RDWR, 0)
-    posix_spawn_file_actions_addopen(&actions, 2, "/dev/null", O_RDWR, 0)
+    for fd in [STDIN_FILENO, STDOUT_FILENO, STDERR_FILENO] {
+        posix_spawn_file_actions_addopen(&actions, fd, "/dev/null", O_RDWR, 0)
+    }
     var attr: posix_spawnattr_t?
     posix_spawnattr_init(&attr)
     posix_spawnattr_setflags(&attr, Int16(POSIX_SPAWN_SETSID))
-    var argv: [UnsafeMutablePointer<CChar>?] = [strdup(argv0.path), nil]
-    defer { argv.forEach { free($0) } }
-    if posix_spawn(&pid, argv0.path, &actions, &attr, &argv, environ) == 0 {
+    var argv: [UnsafeMutablePointer<CChar>?] = [strdup(executable.path), nil]
+    defer { free(argv[0]) }
+    if posix_spawn(&pid, executable.path, &actions, &attr, &argv, environ) == 0 {
         exit(0)
     }
     posix_spawn_file_actions_destroy(&actions)
     posix_spawnattr_destroy(&attr)
-    // Spawn failed: fall through and run in the foreground after all.
+    // The spawn failed. Continue in the foreground.
 }
 
-/// A borderless window that can take keyboard focus.
-///
-/// Borderless windows refuse key status by default; key is what makes the
-/// Cancel button (and its Esc key equivalent) receive events.
-final class BlackoutWindow: NSWindow {
-    /// Reports whether the window can become key.
-    ///
-    /// returns: Always true, so the Cancel button can receive events.
-    override var canBecomeKey: Bool { true }
-}
+/// The per-user LaunchAgent for the unbundled binary.
+struct LoginAgent {
+    let plist: URL
 
-/// Run the break cadence and own the menu bar, as application delegate.
-///
-/// On launch it opts out of App Nap, registers for wake notifications,
-/// installs the status item, and schedules the first break; each break is
-/// one blackout window per screen, torn down together.
-final class TinyEyeBreak: NSObject, NSApplicationDelegate {
-    private var settings: Settings = (everySeconds: 20 * 60, breakSeconds: 20)
-    private var overlays: [NSWindow] = []
-    private var timer: Timer?
-    private var activity: NSObjectProtocol?  // App Nap opt-out; must stay retained
-    private var statusItem: NSStatusItem?
-    private var lastStatus = ""
-    private var pausedUntil: Date?  // non-nil: Pause's one-hour auto-resume
-    private var isPaused: Bool { pausedUntil != nil }
-    private let agentPlist =
-        NSHomeDirectory()
-        + "/Library/LaunchAgents/local.tinyeyebreak.plist"
-
-    /// Set up the status item and the first work timer.
-    func applicationDidFinishLaunching(_ note: Notification) {
-        statusItem = NSStatusBar.system.statusItem(withLength: NSStatusItem.squareLength)
-        statusItem?.button?.image =
-            NSImage(systemSymbolName: "eye", accessibilityDescription: "tinyeyebreak")
-
-        activity = ProcessInfo.processInfo.beginActivity(
-            options: .userInitiatedAllowingIdleSystemSleep, reason: "eye-break timer")
-        NSWorkspace.shared.notificationCenter.addObserver(
-            self, selector: #selector(woke), name: NSWorkspace.didWakeNotification, object: nil)
-
-        refreshStatus()
-        scheduleWork()
+    init(home: URL = FileManager.default.homeDirectoryForCurrentUser) {
+        plist = home.appendingPathComponent("Library/LaunchAgents/local.tinyeyebreak.plist")
     }
 
-    /// Arm a one-shot main-run-loop timer, replacing any timer already armed.
-    ///
-    /// The `.common` mode keeps the timer firing during event tracking
-    /// (open menus, drags), where `.default` would stall.
-    ///
-    /// Parameters
-    /// ----------
-    /// seconds : Delay in whole seconds before the selector fires.
-    /// selector : The method to invoke on self when the timer fires.
-    private func schedule(after seconds: Int, selector: Selector) {
-        timer?.invalidate()
-        let fresh = Timer(
-            timeInterval: Double(seconds), target: self, selector: selector,
-            userInfo: nil, repeats: false)
-        RunLoop.main.add(fresh, forMode: .common)
-        timer = fresh
-    }
+    var enabled: Bool { FileManager.default.fileExists(atPath: plist.path) }
 
-    /// Schedule the next work interval.
-    ///
-    /// After a wake, the first break is held off for at least 60s.
-    private func scheduleWork(afterWake: Bool = false) {
-        schedule(
-            after: max(settings.everySeconds, afterWake ? 60 : 0),
-            selector: #selector(beginBreak))
-    }
-
-    /// Black out every screen and arm the break-end timer.
-    ///
-    /// returns: Nothing. With no screens attached, re-arm the work timer instead.
-    @MainActor @objc private func beginBreak() {
-        let screens = NSScreen.screens
-        guard !screens.isEmpty else {
-            scheduleWork()
+    func toggle(executable: URL = currentExecutable()) throws {
+        if enabled {
+            // Never recursively delete a directory that happens to have the plist's name.
+            guard unlink(plist.path) == 0 else {
+                throw NSError(domain: NSPOSIXErrorDomain, code: Int(errno))
+            }
             return
         }
-        NSApp.activate()  // so the key overlay can take clicks
-        let mouse = NSEvent.mouseLocation
-        let keyScreen = screens.first { NSMouseInRect(mouse, $0.frame, false) } ?? screens[0]
-        overlays = screens.map { blackoutWindow(on: $0, isKey: $0 == keyScreen) }
-        schedule(after: settings.breakSeconds, selector: #selector(endBreak))
-        refreshStatus()
+        let fm = FileManager.default
+        guard executable.pathExtension != "swift", fm.isExecutableFile(atPath: executable.path)
+        else {
+            throw NSError(
+                domain: "local.tinyeyebreak", code: 1,
+                userInfo: [
+                    NSLocalizedDescriptionKey:
+                        "Start tinyeyebreak from a compiled binary to enable Launch at Login."
+                ])
+        }
+        let data = try PropertyListSerialization.data(
+            fromPropertyList: [
+                "Label": "local.tinyeyebreak",
+                "ProgramArguments": [executable.path],
+                "RunAtLoad": true,
+            ], format: .xml, options: 0)
+        try fm.createDirectory(
+            at: plist.deletingLastPathComponent(), withIntermediateDirectories: true)
+        try data.write(to: plist, options: .atomic)
+    }
+}
+
+// MARK: - Blackout windows
+
+/// A nonactivating panel takes Escape without switching the user's active application.
+final class BlackoutWindow: NSPanel {
+    override var canBecomeKey: Bool { cancel != nil }
+    private var cancel: NSButton?
+
+    /// Keep the full global frame, including the menu bar on every display.
+    override func constrainFrameRect(_ frameRect: NSRect, to screen: NSScreen?) -> NSRect {
+        frameRect
     }
 
-    /// One blacked-out window for one screen; only the key screen gets Cancel.
-    @MainActor private func blackoutWindow(on screen: NSScreen, isKey: Bool) -> BlackoutWindow {
-        let window = BlackoutWindow(
-            contentRect: screen.frame, styleMask: .borderless,
-            backing: .buffered, defer: false, screen: screen)
-        window.level = .screenSaver
-        window.collectionBehavior = [.canJoinAllSpaces, .fullScreenAuxiliary]
-        window.backgroundColor = .black
-        window.hasShadow = false
-        window.isReleasedWhenClosed = false
-        if isKey {
-            window.contentView = BlackoutView(cancelAction: #selector(endBreak), target: self)
-            window.makeKeyAndOrderFront(nil)
+    init(frame: NSRect) {
+        // Supplying a screen here would offset the global coordinates on secondary displays.
+        super.init(
+            contentRect: frame, styleMask: [.borderless, .nonactivatingPanel],
+            backing: .buffered, defer: false)
+        level = .screenSaver
+        collectionBehavior = [.canJoinAllSpaces, .fullScreenAuxiliary]
+        backgroundColor = .black
+        hasShadow = false
+        hidesOnDeactivate = false
+        isReleasedWhenClosed = false
+    }
+
+    func addCancelButton(target: AnyObject, action: Selector) {
+        let button = NSButton(title: "Cancel", target: target, action: action)
+        button.keyEquivalent = "\u{1b}"
+        button.appearance = NSAppearance(named: .vibrantDark)
+        button.font = .systemFont(ofSize: 18, weight: .semibold)
+        button.sizeToFit()
+        button.setFrameOrigin(NSPoint(x: 40, y: 40))
+        contentView?.addSubview(button)
+        cancel = button
+    }
+}
+
+// MARK: - Timer and menu bar
+
+@MainActor
+final class TinyEyeBreak: NSObject, NSApplicationDelegate, NSMenuDelegate {
+    private lazy var statusItem = NSStatusBar.system.statusItem(
+        withLength: NSStatusItem.squareLength)
+    private let login = LoginAgent()
+    private var schedule = Schedule() {
+        didSet {
+            if oldValue.phase != schedule.phase || timer?.fireDate != schedule.deadline {
+                updateTimer()
+            }
+        }
+    }
+    private var timer: Timer?
+    private var overlays: [BlackoutWindow] = []
+
+    private let sleepEvents = [
+        NSWorkspace.willSleepNotification: NSWorkspace.didWakeNotification,
+        NSWorkspace.screensDidSleepNotification: NSWorkspace.screensDidWakeNotification,
+        NSWorkspace.sessionDidResignActiveNotification:
+            NSWorkspace.sessionDidBecomeActiveNotification,
+    ]
+
+    func applicationDidFinishLaunching(_ note: Notification) {
+        statusItem.button?.image = NSImage(
+            systemSymbolName: "eye", accessibilityDescription: "tinyeyebreak")
+        let menu = NSMenu()
+        menu.delegate = self
+        statusItem.menu = menu
+
+        let workspace = NSWorkspace.shared.notificationCenter
+        for name in Array(sleepEvents.keys) + sleepEvents.values {
+            workspace.addObserver(
+                self, selector: #selector(workspaceChanged(_:)), name: name, object: nil)
+        }
+        NotificationCenter.default.addObserver(
+            self, selector: #selector(screensChanged(_:)),
+            name: NSApplication.didChangeScreenParametersNotification, object: nil)
+        schedule.restart()
+    }
+
+    @objc private func workspaceChanged(_ note: Notification) {
+        if let wake = sleepEvents[note.name] {
+            schedule.sleep(until: wake)
         } else {
+            schedule.wake(note.name)
+        }
+    }
+
+    /// One deadline at a time. Common modes also fire during menu tracking and drags.
+    private func updateTimer() {
+        timer?.invalidate()
+        timer = nil
+        if schedule.phase != .onBreak { dismissOverlays() }
+        updateStatus()
+        guard let deadline = schedule.deadline else { return }
+        let next = Timer(
+            fireAt: deadline, interval: 0, target: self, selector: #selector(timerFired(_:)),
+            userInfo: nil, repeats: false)
+        if schedule.phase != .onBreak { next.tolerance = 1 }
+        RunLoop.main.add(next, forMode: .common)
+        timer = next
+    }
+
+    @objc private func timerFired(_ sender: Timer) {
+        guard sender === timer else { return }
+        timer = nil
+        statusItem.menu?.cancelTracking()
+        if schedule.phase == .working {
+            breakNow()
+        } else {
+            schedule.restart()
+        }
+    }
+
+    @objc private func togglePause() {
+        schedule.togglePause()
+    }
+
+    @objc private func breakNow() {
+        guard schedule.canTakeBreak else { return }
+        guard showOverlays() else {
+            schedule.restart()
+            return
+        }
+        schedule.takeBreak()
+    }
+
+    @objc private func endBreak() {
+        if schedule.phase == .onBreak { schedule.restart() }
+    }
+
+    @objc private func screensChanged(_ note: Notification) {
+        if schedule.phase == .onBreak, !showOverlays() { schedule.restart() }
+    }
+
+    /// Repeated notifications with unchanged frames need no redraw or focus change.
+    private func showOverlays() -> Bool {
+        let frames = NSScreen.screens.map(\.frame)
+        guard !frames.isEmpty else { return false }
+        if frames == overlays.map(\.frame) { return true }
+
+        let mouse = NSEvent.mouseLocation
+        let key = frames.firstIndex { NSMouseInRect(mouse, $0, false) } ?? 0
+        let old = overlays
+        overlays = frames.map(BlackoutWindow.init(frame:))
+        for (index, window) in overlays.enumerated() where index != key {
             window.orderFrontRegardless()
         }
-        return window
+        overlays[key].addCancelButton(target: self, action: #selector(endBreak))
+        overlays[key].makeKeyAndOrderFront(nil)
+        for window in old { window.orderOut(nil) }
+        return true
     }
 
-    /// Clear the blackout and restart the work cycle.
-    @MainActor @objc private func endBreak() {
-        guard !overlays.isEmpty else { return }
-        dismissOverlays()
-        if !isPaused { scheduleWork() }
-        refreshStatus()
-    }
-
-    /// Order out and forget every blackout window.
-    @MainActor private func dismissOverlays() {
-        overlays.forEach { $0.orderOut(nil) }
+    private func dismissOverlays() {
+        for window in overlays { window.orderOut(nil) }
         overlays.removeAll()
     }
 
-    /// Handle waking from sleep.
-    ///
-    /// If the overdue work timer already ran `beginBreak`, tear the overlays down
-    /// rather than let a break continue.
-    @MainActor @objc private func woke() {
-        dismissOverlays()  // never blackout a waking screen
-        switch pausedUntil {
-        case nil:
-            scheduleWork(afterWake: true)
-        case .some(let until) where Date() >= until:
-            resume(afterWake: true)  // the pause ran out while asleep
-        case .some(let until):
-            schedule(  // keep waiting out the pause
-                after: max(1, Int(until.timeIntervalSinceNow.rounded())),
-                selector: #selector(resumeFromPause))
+    @objc private func pickEvery(_ sender: NSMenuItem) {
+        schedule.setInterval(sender.tag)
+    }
+
+    @objc private func pickBreak(_ sender: NSMenuItem) {
+        schedule.setLength(sender.tag)
+    }
+
+    @objc private func toggleLaunchAtLogin() {
+        do {
+            try login.toggle()
+        } catch {
+            let alert = NSAlert()
+            alert.alertStyle = .warning
+            alert.messageText = "Couldn’t change Launch at Login"
+            alert.informativeText = error.localizedDescription
+            alert.runModal()
         }
     }
 
-    /// Pause for one hour, or resume early.
-    @MainActor @objc private func togglePause() {
-        if isPaused {
-            resume(afterWake: false)
-        } else {
-            pausedUntil = Date().addingTimeInterval(3600)
-            dismissOverlays()
-            schedule(after: 3600, selector: #selector(resumeFromPause))
-            refreshStatus()
-        }
+    private var statusText: String {
+        if schedule.phase == .onBreak { return "On break" }
+        guard let deadline = schedule.deadline else { return "Sleeping" }
+        let time = deadline.formatted(date: .omitted, time: .shortened)
+        return schedule.phase == .paused ? "Paused until " + time : "Next break at " + time
     }
 
-    /// Timer entry point for the auto-resume.
-    @MainActor @objc private func resumeFromPause() { resume(afterWake: false) }
-
-    /// End a pause, whether its deadline arrived or the user beat it.
-    ///
-    /// returns: Nothing. Resuming after a wake keeps the 60 s grace.
-    @MainActor private func resume(afterWake: Bool) {
-        guard isPaused else { return }
-        pausedUntil = nil
-        scheduleWork(afterWake: afterWake)
-        refreshStatus()
+    private func updateStatus() {
+        let text = statusText
+        guard let button = statusItem.button, button.toolTip != text else { return }
+        button.appearsDisabled = schedule.phase == .paused
+        button.toolTip = text
+        button.setAccessibilityLabel("tinyeyebreak, " + text)
     }
 
-    /// Apply a picker choice and restart the work timer.
-    @MainActor private func applySetting() {
-        if !isPaused, overlays.isEmpty { scheduleWork() }
-        refreshStatus()
-    }
-
-    /// Set the work interval, converting to minutes.
-    @MainActor @objc private func pickEvery(_ sender: NSMenuItem) {
-        settings.everySeconds = sender.tag * 60
-        applySetting()
-    }
-
-    /// Set the break length (natively seconds).
-    @MainActor @objc private func pickBreak(_ sender: NSMenuItem) {
-        settings.breakSeconds = sender.tag
-        applySetting()
-    }
-
-    /// Launch at login for an unbundled binary: a per-user LaunchAgent.
-    //
-    /// (NOTE: SMAppService, the modern approach to this, needs an .app bundle).
-    ///
-    /// returns: True when the agent plist exists on disk.
-    private func launchAtLoginEnabled() -> Bool {
-        FileManager.default.fileExists(atPath: agentPlist)
-    }
-
-    /// Install or remove the per-user LaunchAgent.
-    ///
-    /// returns: Nothing. The plist is written or deleted and the menu is redrawn.
-    @MainActor @objc private func toggleLaunchAtLogin() {
-        let fm = FileManager.default
-        if launchAtLoginEnabled() {
-            try? fm.removeItem(atPath: agentPlist)
-        } else {
-            let plist: [String: Any] = [
-                "Label": "local.tinyeyebreak",
-                "ProgramArguments": [currentExecutable().path],
-                "RunAtLoad": true,
-            ]
-            try? fm.createDirectory(
-                atPath: (agentPlist as NSString).deletingLastPathComponent,
-                withIntermediateDirectories: true)
-            if let data = try? PropertyListSerialization.data(
-                fromPropertyList: plist, format: .xml, options: 0)
-            {
-                try? data.write(to: URL(fileURLWithPath: agentPlist))
+    /// Only read the login plist and populate the pickers when AppKit requests the menu.
+    func menuNeedsUpdate(_ menu: NSMenu) {
+        func addPicker(
+            _ title: String, values: [Int], unit: String, current: Int, action: Selector
+        ) {
+            let picker = NSMenu()
+            picker.items = values.map { value in
+                let item = NSMenuItem(title: "\(value) \(unit)", action: action, keyEquivalent: "")
+                item.target = self
+                item.tag = value
+                item.state = value == current ? .on : .off
+                return item
             }
+            menu.addItem(
+                withTitle: "\(title) \(current) \(unit)", action: nil, keyEquivalent: ""
+            ).submenu = picker
         }
-        rebuildMenu()
-    }
 
-    /// Format clock times for the status line.
-    private static let clock: DateFormatter = {
-        let f = DateFormatter()
-        f.timeStyle = .short
-        return f
-    }()
-
-    /// Recompute the status line from actual state.
-    ///
-    /// returns: Nothing. The menu is rebuilt only when the text changes.
-    @MainActor private func refreshStatus() {
-        let text: String
-        switch (pausedUntil, overlays.isEmpty) {
-        case (let until?, _):
-            text = "Paused: resumes at " + Self.clock.string(from: until)
-        case (nil, false):
-            text = "On break"
-        case (nil, true):
-            text =
-                "Running: every \(settings.everySeconds / 60) min, "
-                + "break \(settings.breakSeconds) s"
-        }
-        statusItem?.button?.appearsDisabled = isPaused
-        if text != lastStatus {
-            lastStatus = text
-            rebuildMenu()
-        }
-    }
-
-    /// Build one interval picker submenu with the current choice checked.
-    @MainActor private func pickerMenu(
-        _ values: [Int], unit: String, current: Int, action: Selector
-    ) -> NSMenu {
-        let menu = NSMenu()
-        menu.items = values.map { v in
-            let item = NSMenuItem(title: "\(v) \(unit)", action: action, keyEquivalent: "")
-            item.target = self
-            item.tag = v
-            item.state = v == current ? .on : .off
-            return item
-        }
-        return menu
-    }
-
-    /// Rebuild the entire menu from current state.
-    @MainActor private func rebuildMenu() {
-        let menu = NSMenu()
-        menu.addItem(withTitle: lastStatus, action: nil, keyEquivalent: "").isEnabled = false
+        menu.removeAllItems()
+        menu.addItem(withTitle: statusText, action: nil, keyEquivalent: "").isEnabled = false
+        menu.addItem(.separator())
         menu.addItem(
-            withTitle: isPaused ? "Resume" : "Pause for one hour",
+            withTitle: schedule.pausedUntil == nil ? "Pause for one hour" : "Resume",
             action: #selector(togglePause), keyEquivalent: "p"
         ).target = self
-        for (title, values, current, unit, action) in [
-            (
-                "Break every…", [10, 15, 20, 30, 45], settings.everySeconds / 60, "min",
-                #selector(pickEvery(_:))
-            ),
-            (
-                "Break length…", [10, 15, 20, 30, 60], settings.breakSeconds, "s",
-                #selector(pickBreak(_:))
-            ),
-        ] {
-            menu.addItem(withTitle: title, action: nil, keyEquivalent: "")
-                .submenu = pickerMenu(values, unit: unit, current: current, action: action)
-        }
+        menu.addItem(
+            withTitle: "Take a break now", action: #selector(breakNow), keyEquivalent: "b"
+        ).target = self
+        addPicker(
+            "Break every", values: Schedule.intervals, unit: "min",
+            current: schedule.everyMinutes, action: #selector(pickEvery(_:)))
+        addPicker(
+            "Break for", values: Schedule.lengths, unit: "s",
+            current: schedule.breakSeconds, action: #selector(pickBreak(_:)))
         menu.addItem(.separator())
-        let login = menu.addItem(
-            withTitle: "Launch at Login", action: #selector(toggleLaunchAtLogin), keyEquivalent: "")
-        login.target = self
-        // Image column, not `state`: macOS 26 auto-assigns Quit an image-column glyph,
-        // and state marks render in a wider gutter with padding before the title.
-        login.image =
-            launchAtLoginEnabled()
-            ? NSImage(systemSymbolName: "checkmark", accessibilityDescription: nil) : nil
+        // Place the check in the shortcut column. The thin space prevents a key match.
+        let item = menu.addItem(
+            withTitle: "Launch at Login", action: #selector(toggleLaunchAtLogin),
+            keyEquivalent: login.enabled ? "✓\u{2009}" : "")
+        item.keyEquivalentModifierMask = []
+        item.target = self
         menu.addItem(
             withTitle: "Quit", action: #selector(NSApplication.terminate(_:)), keyEquivalent: "q")
-        statusItem?.menu = menu
     }
 }
 
-/// The black content view holding the Cancel button.
-final class BlackoutView: NSView {
-    /// Build the blackout content for one screen, with Cancel in the lower left.
-    ///
-    /// Parameters
-    /// ----------
-    /// cancelAction : The selector invoked when Cancel is clicked.
-    /// target : The object receiving `cancelAction`.
-    init(cancelAction: Selector, target: Any) {
-        super.init(frame: .zero)
-        let font = NSFont.systemFont(ofSize: 18, weight: .semibold)
-        let cancel = NSButton(title: "Cancel", target: target, action: cancelAction)
-        cancel.keyEquivalent = "\u{1b}"  // Esc cancels as well
-        cancel.appearance = NSAppearance(named: .vibrantDark)
-        cancel.attributedTitle = NSAttributedString(  // the bezel sizes to this
-            string: "Cancel",
-            attributes: [
-                .foregroundColor: NSColor.white,
-                .font: font,
-            ])
-        cancel.translatesAutoresizingMaskIntoConstraints = false
-        addSubview(cancel)
-        NSLayoutConstraint.activate([
-            cancel.leadingAnchor.constraint(equalTo: leadingAnchor, constant: 40),
-            cancel.bottomAnchor.constraint(equalTo: bottomAnchor, constant: -40),
-        ])
+// MARK: - Startup
+
+#if !TESTING
+    let _ = MainActor.assumeIsolated {
+        detachIfInteractive()
+        guard acquireLock(NSHomeDirectory() + "/Library/Caches/tinyeyebreak.lock") else {
+            exit(0)
+        }
+        let app = NSApplication.shared
+        let controller = TinyEyeBreak()
+        app.delegate = controller
+        app.setActivationPolicy(.accessory)
+        withExtendedLifetime(controller) { app.run() }
     }
-
-    /// Traps; the view is only ever built in code.
-    required init?(coder: NSCoder) { fatalError() }
-}
-
-detachIfInteractive()
-if !acquireLock(NSHomeDirectory() + "/Library/Caches/tinyeyebreak.lock") {
-    fputs("tinyeyebreak: already running\n", stderr)
-    exit(0)
-}
-
-let app = NSApplication.shared
-let controller = TinyEyeBreak()  // run() never returns; keeps it alive
-app.delegate = controller
-app.setActivationPolicy(.accessory)  // menu bar only: no Dock icon
-app.run()
+#endif
